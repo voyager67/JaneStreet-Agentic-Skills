@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Generate each fictional scenario, analyze it and compare with the known answers in expected.json.
+
+  python run_examples.py                 all scenarios plus unit checks
+  python run_examples.py --stress 40     also run 40 seeds of no_link and chatter_leads
+  python run_examples.py --out DIR       also write the generated CSVs under DIR
+
+Prints PASS/FAIL per check and exits 1 if any check fails. Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import lead_lag
+import synth
+
+HERE = Path(__file__).resolve().parent
+
+
+class Checker:
+    """Collects PASS/FAIL lines."""
+
+    def __init__(self) -> None:
+        self.failures = 0
+
+    def check(self, name: str, ok: bool, detail: str = "") -> None:
+        if not ok:
+            self.failures += 1
+        print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  [{detail}]" if detail else ""))
+
+
+def window_sum(res: dict[str, Any], key: str) -> int:
+    """Sum a per-window count over all development windows."""
+    return sum(w[key] for w in res["windows"])
+
+
+# ---------------------------------------------------------------- unit checks
+
+def unit_checks(chk: Checker) -> None:
+    """Hand-made cases for the point-in-time and null-handling rules."""
+    d0 = date(2024, 3, 1)
+    vint = [{"date": d0, "count": 10, "first_seen": d0}, {"date": d0, "count": 14, "first_seen": d0 + timedelta(days=3)}]
+    # A date-only first_seen is usable only from the next bar, so a revision first seen on d0+3 counts from d0+4.
+    chk.check("pit_view: nothing visible before the first vintage", lead_lag.pit_view(vint, d0 - timedelta(days=1)) == {})
+    chk.check("pit_view: a date-only first_seen is not visible on its own day (usable from the next bar)",
+              lead_lag.pit_view(vint, d0) == {} and lead_lag.pit_view(vint, d0 + timedelta(days=1)) == {d0: 10})
+    chk.check("pit_view: first vintage until the revision is seen",
+              lead_lag.pit_view(vint, d0 + timedelta(days=3)) == {d0: 10})
+    chk.check("pit_view: revised value once seen", lead_lag.pit_view(vint, d0 + timedelta(days=4)) == {d0: 14})
+
+    # A revision seen after the evaluation time must not leak into the baseline.
+    rows = [{"date": d0 + timedelta(days=i), "count": 10, "first_seen": d0 + timedelta(days=i)} for i in range(25)]
+    rows.append({"date": d0, "count": 500, "first_seen": d0 + timedelta(days=40)})
+    idx = lead_lag.VintageIndex(rows)
+    day = d0 + timedelta(days=25)
+    early = lead_lag.baseline_stats(idx, day, day, None)
+    on_day = lead_lag.baseline_stats(idx, day, d0 + timedelta(days=40), None)  # seen that day, date only: not yet usable
+    late = lead_lag.baseline_stats(idx, day, d0 + timedelta(days=41), None)
+    chk.check("baseline ignores a revision first seen later", abs(early[0] - math.log1p(10)) < 1e-12 and early[2] == 25,
+              f"mean {early[0]:.4f}, n {early[2]}")
+    chk.check("baseline ignores a date-only revision on the day it is first seen", on_day == early)
+    chk.check("baseline uses the revision from the next bar after its first_seen", late[0] > early[0] + 0.1)
+
+    # Null days are unknown, not zero: 30% nulls leave mean, std and z identical to the compact series.
+    values = [10, 14] * 10
+    compact = [{"date": d0 + timedelta(days=i), "count": v, "first_seen": d0 + timedelta(days=i)}
+               for i, v in enumerate(values)]
+    gappy, it = [], iter(values)
+    for i in range(29):
+        v = None if i % 3 == 2 else next(it)
+        gappy.append({"date": d0 + timedelta(days=i), "count": v, "first_seen": d0 + timedelta(days=i)})
+    m1, s1, n1 = lead_lag.baseline_stats(lead_lag.VintageIndex(compact), d0 + timedelta(days=20), date(2030, 1, 1), None)
+    m2, s2, n2 = lead_lag.baseline_stats(lead_lag.VintageIndex(gappy), d0 + timedelta(days=29), date(2030, 1, 1), None)
+    expected_mean = (math.log1p(10) + math.log1p(14)) / 2
+    chk.check("null days: same mean/std/count as the compact series",
+              abs(m1 - m2) < 1e-12 and abs(s1 - s2) < 1e-12 and n1 == n2 == 20 and abs(m1 - expected_mean) < 1e-12,
+              f"mean {m2:.4f}, n {n2}")
+    chk.check("null days: identical z-score", lead_lag.chatter_z(30, m1, s1) == lead_lag.chatter_z(30, m2, s2))
+    zero_filled_mean = sum(math.log1p(r["count"] or 0) for r in gappy) / len(gappy)
+    chk.check("null days: zero-filling would change the baseline", abs(zero_filled_mean - m2) > 0.5,
+              f"zero-filled mean {zero_filled_mean:.3f} vs {m2:.3f}")
+
+    start = d0 + timedelta(days=10)
+    _, _, n_start = lead_lag.baseline_stats(lead_lag.VintageIndex(compact), d0 + timedelta(days=20), date(2030, 1, 1), start)
+    chk.check("tracking_start: earlier days are excluded, not zeroed", n_start == 10, f"n {n_start}")
+
+    pairs = lead_lag.match_episodes([10, 30, 50], [8, 30, 53, 70], 3)
+    chk.check("match_episodes: one-to-one, smallest |lag| first", pairs == [(1, 1), (0, 0), (2, 2)], str(pairs))
+    chk.check("sign test: 5 vs 0 is 0.0625, 3 vs 3 is 1",
+              abs(lead_lag.sign_test_p(5, 0) - 0.0625) < 1e-12 and lead_lag.sign_test_p(3, 3) == 1.0)
+    chk.check("episodes: gap of 3 bars starts a new episode", lead_lag.episode_onsets([5, 6, 8, 11, 12], 2) == [5, 11])
+
+
+def input_checks(chk: Checker, seed: int) -> None:
+    """Missing first_seen is refused; assumed lag is labelled approximate; CSV round trip keeps nulls."""
+    chatter, prices, _ = synth.generate("chatter_leads", seed)
+    bare = [{"date": r["date"], "count": r["count"], "first_seen": None} for r in chatter]
+    try:
+        lead_lag.analyze(bare, prices)
+        refused = False
+    except lead_lag.InputError:
+        refused = True
+    chk.check("no first_seen column: refused without --assume-lag-days", refused)
+    approx = lead_lag.analyze(bare, prices, assume_lag_days=0)
+    chk.check("assumed lag: mode is approximate_pit and says so", approx["mode"] == "approximate_pit"
+              and any("approximate PIT" in c for c in approx["caveats"]), approx["verdict"])
+
+    chatter, prices, truth = synth.generate("null_gaps", seed)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = synth.write_scenario(Path(tmp), chatter, prices, truth)
+        back = lead_lag.load_chatter(str(folder / "chatter.csv"))
+        same = lead_lag.analyze(back, lead_lag.load_prices(str(folder / "prices.csv")))
+    direct = lead_lag.analyze(chatter, prices)
+    chk.check("CSV round trip keeps nulls as null and gives the same verdict",
+              sum(r["count"] is None for r in back) == sum(r["count"] is None for r in chatter)
+              and same["verdict"] == direct["verdict"] and same["windows"] == direct["windows"])
+
+
+def _rejects(fn: Any) -> bool:
+    """True if fn() raises InputError (any other outcome, including another exception, is False)."""
+    try:
+        fn()
+    except lead_lag.InputError:
+        return True
+    except Exception:  # noqa: BLE001 - a crash is not a clear input error
+        return False
+    return False
+
+
+def review_checks(chk: Checker, seed: int) -> None:
+    """Regression checks for input validation, edge censoring, point-in-time coverage and the adapter."""
+    chatter, prices, _ = synth.generate("chatter_leads", seed)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for bad in ("nan", "inf", "-inf"):
+            path = Path(tmp) / "prices.csv"
+            path.write_text(f"date,close\n2024-01-01,{bad}\n2024-01-02,10\n", encoding="utf-8")
+            chk.check(f"load_prices: close '{bad}' is rejected with a clear error",
+                      _rejects(lambda: lead_lag.load_prices(str(path))))
+    for bad in (math.nan, math.inf, -math.inf):
+        broken = [dict(r) for r in prices]
+        broken[50]["close"] = bad
+        chk.check(f"analyze: non-finite close {bad} is rejected with InputError",
+                  _rejects(lambda: lead_lag.analyze(chatter, broken)))
+
+    # Segment 0..99, window 5: price onset 4 is cut by the start edge. It must not take chatter onset 8
+    # away from the fully observed price onset 13.
+    seg, window = lead_lag.Segment(0, 99), 5
+    stats = lead_lag.evaluate_window([4, 13], [8], seg, window, lambda b, w: 1.0, None)
+    chk.check("edge censoring: a censored price onset does not take the partner of an observed one",
+              stats["matched"] == 1 and stats["miss"] == 0 and stats["n_price_ep"] == 1,
+              f"matched {stats['matched']}, miss {stats['miss']}, n_price_ep {stats['n_price_ep']}")
+    stats = lead_lag.evaluate_window([6], [4, 9], seg, window, lambda b, w: 1.0, None)
+    chk.check("edge censoring: a censored chatter onset does not take the partner of an observed one",
+              stats["matched"] == 1 and stats["false_alarm"] == 0 and stats["n_chatter_ep"] == 1,
+              f"matched {stats['matched']}, false_alarm {stats['false_alarm']}")
+    chk.check("edge censoring: _count_valid_pairs filters before matching",
+              lead_lag._count_valid_pairs([4, 13], [8], seg, window) == 1)
+
+    bare = [{"date": r["date"], "count": r["count"], "first_seen": None} for r in chatter]
+    chk.check("assume_lag_days: negative lag is rejected", _rejects(lambda: lead_lag.analyze(bare, prices, assume_lag_days=-3)))
+    chk.check("assume_lag_days: zero is still allowed",
+              lead_lag.analyze(bare, prices, assume_lag_days=0)["mode"] == "approximate_pit")
+
+    # Every day is null when first seen and backfilled 40 days later: at the time of each price episode
+    # the chatter around it was unknown, so no episode may be called a miss.
+    backfilled = []
+    for r in chatter:
+        backfilled.append({"date": r["date"], "count": None, "first_seen": r["date"]})
+        backfilled.append({"date": r["date"], "count": r["count"], "first_seen": r["date"] + timedelta(days=40)})
+    res = lead_lag.analyze(backfilled, prices)
+    miss, inc = window_sum(res, "miss"), window_sum(res, "inconclusive")
+    chk.check("coverage uses data visible at the time: later backfill does not turn unknown into a miss",
+              miss == 0 and inc > 0, f"miss {miss}, inconclusive {inc}")
+
+    tie_checks(chk)
+    availability_checks(chk)
+    parameter_checks(chk, chatter, prices)
+    duplicate_price_checks(chk, chatter, prices)
+    contradiction_checks(chk)
+    adapter_checks(chk)
+
+
+def tie_checks(chk: Checker) -> None:
+    """Equal-distance partners are ambiguous: the sign of the lag must not decide the direction."""
+    seg, window = lead_lag.Segment(0, 99), 5
+    free = lambda b, w: 1.0  # noqa: E731 - full coverage, irrelevant here
+
+    def counts(price_on: list[int], chat_on: list[int]) -> tuple[int, int, int, int, int, int]:
+        s = lead_lag.evaluate_window(price_on, chat_on, seg, window, free, None)
+        return (s["matched"], s["ambiguous"], s["chatter_first"], s["price_first"], s["false_alarm"], s["miss"])
+
+    # One price onset, chatter 2 bars before and 2 bars after: one match, direction not counted, one false alarm.
+    chk.check("ties: chatter at -2 and +2 around a price onset is matched but ambiguous, not chatter_first",
+              counts([40], [38, 42]) == (1, 1, 0, 0, 1, 0), str(counts([40], [38, 42])))
+    # Mirror image in time (x -> 99 - x): the result must be identical, so the code has no direction preference.
+    chk.check("ties: the time-reversed case gives the same counts",
+              counts([59], [57, 61]) == counts([40], [38, 42]))
+    # Same with the roles swapped: one chatter onset, price onsets 2 bars before and after.
+    chk.check("ties: one chatter onset between two price onsets 2 bars away is ambiguous too",
+              counts([38, 42], [40]) == (1, 1, 0, 0, 0, 1), str(counts([38, 42], [40])))
+    chk.check("ties: reversing that case gives the same counts", counts([57, 61], [59]) == counts([38, 42], [40]))
+    # A chain of equal distances (price 10 and 14 both 2 away from chatter 12; price 10 also 2 from chatter 8).
+    flagged = lead_lag.match_episodes_flagged([10, 14], [8, 12], 5)
+    chk.check("ties: a chain of equal-distance candidates flags every pair it decides",
+              len(flagged) == 2 and all(f for _, _, f in flagged), str(flagged))
+    # Different distances are not a tie: the nearer partner wins and keeps its direction.
+    chk.check("ties: unequal distances (2 vs 3) are not ambiguous", counts([40], [38, 43]) == (1, 0, 1, 0, 1, 0),
+              str(counts([40], [38, 43])))
+    chk.check("ties: a lone match keeps its direction",
+              counts([40], [43]) == (1, 0, 0, 1, 0, 0) and counts([40], [40]) == (1, 0, 0, 0, 0, 0))
+    chk.check("ties: match_episodes keeps returning plain (price, chatter) pairs",
+              lead_lag.match_episodes([40], [38, 42], 5) == [(0, 0)])
+
+    # Dependent matches (review by CodeRabbit): price 40 and 44 tie for chatter 42, and chatter 49 can only pair
+    # with price 44. Whether 44-49 exists depends on which price the tie took, so it must not get a direction.
+    want = (2, 2, 0, 0, 0, 0)  # matched, ambiguous, chatter_first, price_first, false_alarm, miss
+    chk.check("dependent ties: price [40, 44], chatter [42, 49]: both pairs ambiguous, no direction counted",
+              counts([40, 44], [42, 49]) == want, str(counts([40, 44], [42, 49])))
+    flagged = lead_lag.match_episodes_flagged([40, 44], [42, 49], 5)
+    chk.check("dependent ties: the follow-up pair 44-49 is flagged as well, not only the tie itself",
+              sorted(flagged) == [(0, 0, True), (1, 1, True)], str(flagged))
+    # Mirror in time (x -> 99 - x): price [55, 59], chatter [50, 57]. The same counts, whichever side the tie is on.
+    chk.check("dependent ties: the time-mirrored case [55, 59] / [50, 57] gives the same counts",
+              counts([55, 59], [50, 57]) == want, str(counts([55, 59], [50, 57])))
+    mirrored = lead_lag.match_episodes_flagged([55, 59], [50, 57], 5)
+    chk.check("dependent ties: the mirrored follow-up pair 55-50 is flagged too",
+              sorted(mirrored) == [(0, 0, True), (1, 1, True)], str(mirrored))
+    # The dependency can sit on the chatter side too: chatter 38 and 42 tie for price 40, price 46 can only use 42.
+    chk.check("dependent ties: a dependent pair through a tied chatter onset is ambiguous (price [40, 46], chatter [38, 42])",
+              counts([40, 46], [38, 42]) == want, str(counts([40, 46], [38, 42])))
+    chk.check("dependent ties: and its mirror (price [53, 59], chatter [57, 61]) gives the same counts",
+              counts([53, 59], [57, 61]) == want, str(counts([53, 59], [57, 61])))
+    # A later pair that shares no onset with the tie keeps its direction: price 60 / chatter 63 is price_first.
+    chk.check("dependent ties: an unrelated later pair keeps its direction",
+              counts([40, 60], [38, 42, 63]) == (2, 1, 0, 1, 1, 0), str(counts([40, 60], [38, 42, 63])))
+
+
+def _shock_dataset(spike_seen: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """200 weekday bars with one +12% shock on bar 102 and flat chatter with one spike dated that same bar.
+
+    Every ordinary day is first seen at 09:30 on its own date (before the close). Only the spike's first_seen varies.
+    Returns (chatter_rows, price_rows, shock_bar).
+    """
+    bars: list[date] = []
+    day = date(2024, 1, 1)
+    while len(bars) < 200:
+        if day.weekday() < 5:
+            bars.append(day)
+        day += timedelta(days=1)
+    shock = 102
+    close, prices = 100.0, []
+    for b, d in enumerate(bars):
+        if b:
+            close *= math.exp(0.12 if b == shock else (0.005 if b % 2 else -0.005))
+        prices.append({"date": d, "close": close})
+    chatter = []
+    for k in range((bars[-1] - bars[0]).days + 1):
+        d = bars[0] + timedelta(days=k)
+        seen = spike_seen if d == bars[shock] else datetime.combine(d, dtime(9, 30))
+        chatter.append({"date": d, "count": 400 if d == bars[shock] else 10 + k % 3, "first_seen": seen})
+    return chatter, prices, shock
+
+
+def availability_checks(chk: Checker) -> None:
+    """One rule for first_seen: date only -> next price bar; with a time -> compared with the bar close."""
+    fri = date(2024, 3, 1)   # a Friday
+    close = lead_lag.DEFAULT_BAR_CLOSE
+    chk.check("available_from: a date-only first_seen is usable from the next day, the close time does not matter",
+              lead_lag.available_from(fri, close) == fri + timedelta(days=1)
+              and lead_lag.available_from(fri, dtime(23, 59)) == fri + timedelta(days=1))
+    chk.check("available_from: a time at or before the close counts for that day, a later one for the next day",
+              lead_lag.available_from(datetime(2024, 3, 1, 15, 59), close) == fri
+              and lead_lag.available_from(datetime(2024, 3, 1, 16, 0), close) == fri
+              and lead_lag.available_from(datetime(2024, 3, 1, 16, 1), close) == fri + timedelta(days=1))
+    chk.check("available_from: the bar close is a parameter",
+              lead_lag.available_from(datetime(2024, 3, 1, 20, 0), dtime(21, 0)) == fri)
+    chk.check("available_from: a timestamp with a UTC offset is refused, not guessed",
+              _rejects(lambda: lead_lag.available_from(datetime(2024, 3, 1, 15, 0, tzinfo=timezone.utc), close)))
+
+    # Index level: a value exported after the close of D is not known at D's close, only from the next bar.
+    for label, seen in (("date-only", fri), ("20:00 timestamp", datetime(2024, 3, 1, 20, 0))):
+        idx = lead_lag.VintageIndex([{"date": fri, "count": 50, "first_seen": seen}])
+        chk.check(f"after-close export ({label}): unknown at that day's close, known at the next bar's",
+                  idx.value_at(fri, fri) is None and idx.value_at(fri, fri + timedelta(days=1)) == 50
+                  and not idx.is_known(fri, fri, None) and idx.is_known(fri, fri + timedelta(days=1), None))
+    idx = lead_lag.VintageIndex([{"date": fri, "count": 50, "first_seen": datetime(2024, 3, 1, 15, 30)}])
+    chk.check("a timestamp before the close is known at that day's close", idx.value_at(fri, fri) == 50)
+
+    # A Friday after-close export belongs to Monday's bar (Saturday maps to the next bar by date lookup).
+    bars = [date(2024, 2, 29), fri, date(2024, 3, 4)]
+    ev = [(lead_lag.available_from(datetime(2024, 3, 1, 20, 0)), fri)]
+    chk.check("event_bars: a Friday after-close export lands on Monday's bar",
+              lead_lag.event_bars(ev, bars) == [2] and lead_lag.event_bars([(fri, fri)], bars) == [1])
+
+    # End to end: spike and shock share a date. Only the first_seen of the spike differs between the runs.
+    def outcome(spike_seen: Any, **kw: Any) -> tuple[str, str]:
+        chatter, prices, _ = _shock_dataset(spike_seen)
+        res = lead_lag.analyze(chatter, prices, **kw)
+        c = res["counts"]
+        if c["price_episodes"] != 1 or c["chatter_episodes"] != 1:  # the fixture itself is broken
+            return (f"fixture: {c}", "")
+        seen = {("simultaneous" if w["simultaneous"] else "price_first" if w["price_first"]
+                 else "chatter_first" if w["chatter_first"] else "unmatched") for w in res["windows"]}
+        return (",".join(sorted(seen)), res["parameters"]["bar_close"])
+
+    shock_day = _shock_dataset(date(2024, 1, 1))[1][102]["date"]
+    runs = [
+        ("date-only first_seen on the shock day", shock_day, {}, "price_first"),
+        ("first_seen 20:00 on the shock day (after the 16:00 close)", datetime.combine(shock_day, dtime(20, 0)), {},
+         "price_first"),
+        ("first_seen 15:30 on the shock day (before the close)", datetime.combine(shock_day, dtime(15, 30)), {},
+         "simultaneous"),
+        ("first_seen exactly at the 16:00 close", datetime.combine(shock_day, dtime(16, 0)), {}, "simultaneous"),
+        ("first_seen 20:00 with --bar-close 21:00", datetime.combine(shock_day, dtime(20, 0)), {"bar_close": "21:00"},
+         "simultaneous"),
+    ]
+    for label, seen, kw, want in runs:
+        got = outcome(seen, **kw)[0]
+        chk.check(f"after-close: {label}: the same-day pair is {want} in every window", got == want, f"got {got}")
+    chk.check("after-close: the bar close is reported in the parameters",
+              outcome(shock_day, bar_close=dtime(15, 0))[1] == "15:00" and outcome(shock_day)[1] == "16:00")
+
+    # An assumed lag is date-only too: lag 0 means usable from the next bar, so the same-day pair is price_first.
+    chk.check("assume_lag_days 0 means date-only: usable from the next bar (labelled approximate PIT)",
+              lead_lag.analyze([{"date": r["date"], "count": r["count"], "first_seen": None}
+                                for r in _shock_dataset(shock_day)[0]], _shock_dataset(shock_day)[1],
+                               assume_lag_days=0)["windows"][0]["price_first"] == 1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "chatter.csv"
+        path.write_text("date,count,first_seen\n2024-03-01,10,2024-03-01\n2024-03-01,12,2024-03-01T20:00\n"
+                        "2024-03-02,11,2024-03-02 09:30\n", encoding="utf-8")
+        rows = lead_lag.load_chatter(str(path))
+        chk.check("load_chatter: first_seen may be a date or an exchange-local datetime",
+                  [type(r["first_seen"]) for r in rows] == [date, datetime, datetime]
+                  and rows[1]["first_seen"] == datetime(2024, 3, 1, 20, 0))
+        for bad, why in (("2024-03-01T20:00+00:00", "UTC offset"), ("2024-03-01T20:00Z", "UTC offset (Z)"),
+                         ("2024-02-29T20:00", "before the date"), ("yesterday", "not a date")):
+            path.write_text(f"date,count,first_seen\n2024-03-01,10,{bad}\n", encoding="utf-8")
+            chk.check(f"load_chatter: first_seen {bad!r} is rejected ({why})",
+                      _rejects(lambda: lead_lag.load_chatter(str(path))))
+
+
+def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
+    """price_z, chatter_z, min_count and merge_gap are validated with errors that name the parameter."""
+
+    def refused(name: str, value: Any) -> bool:
+        try:
+            lead_lag.analyze(chatter, prices, **{name: value})
+        except lead_lag.InputError as exc:
+            return name in str(exc)
+        except Exception:  # noqa: BLE001 - a crash is not a clear input error
+            return False
+        return False
+
+    for name in ("price_z", "chatter_z"):
+        bad = [0, 0.0, -1.5, math.nan, math.inf, -math.inf, "3", None, True]
+        chk.check(f"{name}: zero, negative, NaN, infinite, non-numeric and boolean values are rejected by name",
+                  all(refused(name, v) for v in bad), str([v for v in bad if not refused(name, v)]))
+    bad = [0, -1, 2.5, "5", None, True]
+    chk.check("min_count: zero, negative, fractional, non-numeric and boolean values are rejected by name",
+              all(refused("min_count", v) for v in bad), str([v for v in bad if not refused("min_count", v)]))
+    bad = [-1, 11, 2.5, "2", None, True]
+    chk.check("merge_gap: negative, above the longest window, fractional, non-numeric and boolean are rejected",
+              all(refused("merge_gap", v) for v in bad), str([v for v in bad if not refused("merge_gap", v)]))
+    bad = ["4pm", "25:00", "", None, 16, True, dtime(16, 0, tzinfo=timezone.utc)]
+    chk.check("bar_close: malformed, non-time and offset-carrying values are rejected by name",
+              all(refused("bar_close", v) for v in bad), str([v for v in bad if not refused("bar_close", v)]))
+    chk.check("bar_close: HH:MM text and time objects are accepted",
+              all(lead_lag.analyze(chatter, prices, bar_close=v)["parameters"]["bar_close"] == want
+                  for v, want in (("09:30", "09:30"), (dtime(16, 0), "16:00"), ("16:00:30", "16:00:30"))))
+    chk.check("merge_gap: the bound follows the windows (11 is fine with a window of 12)",
+              lead_lag.analyze(chatter, prices, windows=(1, 3, 12), merge_gap=11)["parameters"]["merge_gap"] == 11)
+    chk.check("parameters: the smallest sensible values are accepted",
+              lead_lag.analyze(chatter, prices, price_z=0.5, chatter_z=1, min_count=1, merge_gap=0)
+              ["parameters"]["min_count"] == 1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = synth.write_scenario(Path(tmp), chatter, prices, {"scenario": "cli_params"})
+        base = ["--chatter", str(folder / "chatter.csv"), "--prices", str(folder / "prices.csv")]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            codes = [lead_lag.main(base + flags) for flags in
+                     (["--price-z", "0"], ["--chatter-z", "nan"], ["--min-count", "0"], ["--merge-gap", "-1"])]
+        chk.check("CLI: invalid parameters exit with code 2 and an error message",
+                  codes == [2, 2, 2, 2] and err.getvalue().count("error:") == 4, f"codes {codes}")
+        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+            bad_code = lead_lag.main(base + ["--bar-close", "25:00"])
+            ok_code = lead_lag.main(base + ["--bar-close", "21:00", "--json"])
+        chk.check("CLI: --bar-close is validated and passed through",
+                  bad_code == 2 and "bar_close" in err.getvalue() and ok_code == 0
+                  and json.loads(out.getvalue())["parameters"]["bar_close"] == "21:00")
+
+
+def duplicate_price_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
+    """A date that appears twice in the daily closes is rejected, in the CSV loader and in analyze()."""
+    twice = prices + [{"date": prices[10]["date"], "close": prices[10]["close"] * 1.01}]
+    chk.check("analyze: a duplicated price date is rejected with InputError", _rejects(lambda: lead_lag.analyze(chatter, twice)))
+    same = prices + [dict(prices[10])]
+    chk.check("analyze: an exact duplicate row is rejected too", _rejects(lambda: lead_lag.analyze(chatter, same)))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "prices.csv"
+        path.write_text("date,close\n2024-01-02,10\n2024-01-03,11\n2024-01-02,10.5\n", encoding="utf-8")
+        try:
+            lead_lag.load_prices(str(path))
+            msg = ""
+        except lead_lag.InputError as exc:
+            msg = str(exc)
+        chk.check("load_prices: a duplicated date is rejected and the message names the date",
+                  "duplicate" in msg and "2024-01-02" in msg, msg)
+
+
+def contradiction_checks(chk: Checker) -> None:
+    """Windows that assert different links contradict each other; a narrow window seeing nothing does not."""
+    contradict = lead_lag.windows_contradict
+    chk.check("windows: chatter_leads vs price_leads contradict", contradict(["chatter_leads", "price_leads", "inconclusive"]))
+    chk.check("windows: chatter_leads vs simultaneous contradict", contradict(["inconclusive", "chatter_leads", "simultaneous"]))
+    chk.check("windows: price_leads vs simultaneous contradict", contradict(["price_leads", "simultaneous"]))
+    chk.check("windows: one link verdict plus inconclusive is not a contradiction",
+              not contradict(["inconclusive", "chatter_leads", "chatter_leads"]) and not contradict(["simultaneous"]))
+    chk.check("windows: a lead at a wider window with no_link_visible at a narrower one is not a contradiction "
+              "(the narrow window cannot see the lag)",
+              not contradict(["no_link_visible", "chatter_leads", "chatter_leads", "inconclusive"])
+              and not contradict(["no_link_visible", "inconclusive"]))
+
+
+def _adapter_snippet() -> str:
+    text = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
+    match = re.search(r"```python\n(import csv.*?)```", text, re.S)
+    if match is None:
+        raise SystemExit("assetfeed-adapter.md: append snippet not found")
+    return match.group(1)
+
+
+def adapter_checks(chk: Checker) -> None:
+    """The documented append snippet stamps the pull date and drops the day that was still open then."""
+    series = [{"date": d, "value": v} for d, v in (("2026-01-03", 10), ("2026-01-04", None), ("2026-01-05", 12))]
+    payload = json.dumps({"success": True, "data": {"series": series}})
+    pulled = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()   # long before this test runs
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as work:
+        script = Path(work) / "append_pull.py"
+        script.write_text(_adapter_snippet(), encoding="utf-8")
+        raw = Path(tmp) / "raw_pull.json"
+        raw.write_text(payload, encoding="utf-8")
+        os.utime(raw, (pulled, pulled))
+        out = Path(tmp) / "chatter.csv"
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out)], check=True)
+        got = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out.open(encoding="utf-8"))]
+        want = [("2026-01-03", "10", "2026-01-05"), ("2026-01-04", "", "2026-01-05")]
+        chk.check("adapter: first_seen is the pull date (file time), not the processing date; open day dropped",
+                  got == want, str(got))
+        out2 = Path(tmp) / "chatter2.csv"
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out2), "2026-01-04"], check=True)
+        got2 = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out2.open(encoding="utf-8"))]
+        chk.check("adapter: an explicit pull date overrides the file time",
+                  got2 == [("2026-01-03", "10", "2026-01-04")], str(got2))
+        bad = subprocess.run([sys.executable, "-I", str(script), str(raw), str(Path(tmp) / "c3.csv"), "not-a-date"],
+                             capture_output=True, text=True)
+        chk.check("adapter: a malformed pull date is refused", bad.returncode != 0)
+
+
+# ---------------------------------------------------------------- scenarios
+
+def scenario_checks(chk: Checker, expected: dict[str, Any], out_dir: Path | None) -> None:
+    """Run every scenario at the fixed seed and compare with expected.json."""
+    seed = expected["seed"]
+    for name, exp in expected["scenarios"].items():
+        chatter, prices, truth = synth.generate(name, seed)
+        if out_dir is not None:
+            synth.write_scenario(out_dir, chatter, prices, truth)
+        chk.check(f"{name}: generator truth agrees with expected.json", truth["verdict"] == exp["verdict"]
+                  and truth.get("verdict_leaky") == exp.get("verdict_leaky"))
+        kw: dict[str, Any] = {}
+        if "tracking_start_day" in exp:
+            kw["tracking_start"] = synth.START + timedelta(days=exp["tracking_start_day"])
+        res = lead_lag.analyze(chatter, prices, **kw)
+        c = res["counts"]
+        chk.check(f"{name}: verdict {exp['verdict']}", res["verdict"] == exp["verdict"],
+                  f"got {res['verdict']} ({res['reason']}); episodes price {c['price_episodes']}, "
+                  f"chatter {c['chatter_episodes']}; window {res['selected_window']}")
+        if "window_reason" in exp:
+            reasons = {w["reason"] for w in res["windows"]}
+            chk.check(f"{name}: development windows report '{exp['window_reason']}'",
+                      exp["window_reason"] in reasons, f"reasons {sorted(reasons)}")
+        if "verdict_leaky" in exp:
+            leaky = lead_lag.analyze(chatter, prices, leaky=True)
+            chk.check(f"{name}: leaky run says {exp['verdict_leaky']} (look-ahead trap), PIT says {exp['verdict']}",
+                      leaky["verdict"] == exp["verdict_leaky"] and leaky["mode"] == "leaky"
+                      and lead_lag.LEAKY_HEADER in lead_lag.format_report(leaky),
+                      f"leaky {leaky['verdict']}, pit {res['verdict']}")
+        if "tracking_start_day" in exp:
+            without = lead_lag.analyze(chatter, prices)
+            miss_with, miss_without = window_sum(res, "miss"), window_sum(without, "miss")
+            inc_with = window_sum(res, "inconclusive")
+            chk.check(f"{name}: without --tracking-start more misses are reported (zeros read as silence)",
+                      miss_without > miss_with, f"misses {miss_without} vs {miss_with}")
+            chk.check(f"{name}: with --tracking-start early shocks are inconclusive, not misses", inc_with > 0,
+                      f"inconclusive {inc_with}")
+
+
+# ---------------------------------------------------------------- stress
+
+def stress_checks(chk: Checker, expected: dict[str, Any], n: int) -> None:
+    """False-positive rate on no_link and hit rate on chatter_leads over n fresh seeds."""
+    start = expected["stress"]["seed_start"]
+    seeds = range(start, start + n)
+
+    def verdicts(name: str) -> list[str]:
+        return [lead_lag.analyze(*synth.generate(name, s)[:2])["verdict"] for s in seeds]
+
+    nl = verdicts("no_link")
+    fp = sum(v in ("chatter_leads", "price_leads") for v in nl) / n
+    limit = expected["stress"]["no_link"]["max_false_positive_rate"]
+    chk.check(f"stress no_link x{n}: false-positive rate <= {limit}", fp <= limit,
+              f"rate {fp:.3f}; no_link_visible {nl.count('no_link_visible')}/{n}")
+    cl = verdicts("chatter_leads")
+    hit = cl.count("chatter_leads") / n
+    floor = expected["stress"]["chatter_leads"]["min_hit_rate"]
+    chk.check(f"stress chatter_leads x{n}: chatter_leads rate >= {floor}", hit >= floor,
+              f"rate {hit:.3f}; wrong-way verdicts {sum(v == 'price_leads' for v in cl)}")
+
+
+def main() -> int:
+    """Entry point."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stress", type=int, default=0, metavar="N", help="also run N seeds of no_link and chatter_leads")
+    ap.add_argument("--out", help="directory to write the generated CSVs (one subfolder per scenario)")
+    a = ap.parse_args()
+    expected = json.loads((HERE / "expected.json").read_text(encoding="utf-8"))
+    chk, t0 = Checker(), time.time()
+    unit_checks(chk)
+    input_checks(chk, expected["seed"])
+    review_checks(chk, expected["seed"])
+    scenario_checks(chk, expected, Path(a.out) if a.out else None)
+    if a.stress > 0:
+        stress_checks(chk, expected, a.stress)
+    print(f"\n{'ALL CHECKS PASSED' if not chk.failures else str(chk.failures) + ' CHECK(S) FAILED'} "
+          f"in {time.time() - t0:.1f}s")
+    return 1 if chk.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
