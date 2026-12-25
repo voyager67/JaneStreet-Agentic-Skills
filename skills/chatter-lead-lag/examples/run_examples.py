@@ -253,6 +253,42 @@ def tie_checks(chk: Checker) -> None:
               counts([58, 59], [56, 57]) == (2, 2, 0, 0, 0, 0), str(counts([58, 59], [56, 57])))
 
     mirror_checks(chk)
+    leftover_checks(chk)
+
+
+def leftover_checks(chk: Checker) -> None:
+    """open_price lists only price onsets that an equally good matching can really leave without a partner."""
+    # Price 40 takes chatter 40 in every best matching; 44 and 48 compete for chatter 46 and one of them is left.
+    got = lead_lag.match_onsets([40, 44, 48], [40, 46], 4).open_price
+    chk.check("open_price: a forced-matched price is not listed among the possible leftovers", got == [(1, 2)], str(got))
+    got = lead_lag.match_onsets([51, 55, 59], [53, 59], 4).open_price
+    chk.check("open_price: the time-mirrored case [51, 55, 59] / [53, 59] lists the other two", got == [(0, 1)], str(got))
+    # The forced onset is poorly covered, the two candidates are well covered: the leftover is a miss.
+    seg = lead_lag.Segment(0, 99)
+    res = lead_lag.evaluate_window([40, 44, 48], [40, 46], seg, 4, lambda b, w: 0.0 if b == 40 else 1.0, None)
+    chk.check("open_price: poor coverage of a forced-matched price does not turn a miss into inconclusive",
+              (res["miss"], res["inconclusive"]) == (1, 0), str((res["miss"], res["inconclusive"])))
+    res = lead_lag.evaluate_window([40, 44, 48], [40, 46], seg, 4, lambda b, w: 0.0 if b == 48 else 1.0, None)
+    chk.check("open_price: poor coverage of a real candidate still makes it inconclusive",
+              (res["miss"], res["inconclusive"]) == (0, 1), str((res["miss"], res["inconclusive"])))
+
+    # Random small inputs against brute force over every best matching.
+    rng, wrong = random.Random(7), []
+    for _ in range(300):
+        price_on = sorted(rng.sample(range(20), rng.randint(1, 6)))
+        chat_on = sorted(rng.sample(range(20), rng.randint(1, 6)))
+        window = rng.randint(1, 5)
+        edges = {(i, j): abs(c - p) for i, p in enumerate(price_on) for j, c in enumerate(chat_on)
+                 if abs(c - p) <= window}
+        best = _optimal_matchings(edges) if edges else [frozenset()]
+        can_be_left = set()
+        for m in best:
+            can_be_left |= set(range(len(price_on))) - {i for i, _ in m}
+        open_price = lead_lag.match_onsets(price_on, chat_on, window).open_price
+        listed = {i for entry in open_price for i in entry}
+        if listed != can_be_left or len(open_price) != len(price_on) - len(best[0]):
+            wrong.append((price_on, chat_on, window, open_price, sorted(can_be_left)))
+    chk.check("open_price: matches brute force on 300 random inputs", not wrong, str(wrong[:2]))
 
 
 def mirror_checks(chk: Checker) -> None:
@@ -597,7 +633,7 @@ def _adapter_snippet() -> str:
 
 
 def adapter_checks(chk: Checker) -> None:
-    """The documented append snippet: UTC pull day filters the open day, the exchange-local date stamps first_seen."""
+    """The documented append snippet: UTC pull day filters the open day, the exchange-local time stamps first_seen."""
     series = [{"date": d, "value": v} for d, v in
               (("2026-01-03", 10), ("2026-01-04", None), ("2026-01-05", 12), ("2026-01-06", 14))]
     payload = json.dumps({"success": True, "data": {"series": series}})
@@ -629,12 +665,12 @@ def adapter_checks(chk: Checker) -> None:
         # Pulled 2026-01-06 01:30 UTC = 2026-01-05 20:30 in New York (-05:00): the UTC day 01-06 was still open,
         # but the pull happened on the local date 01-05.
         got = pull("--exchange-tz=-05:00", mtime=at(6, 1, 30))[1]
-        chk.check("adapter: first_seen is the exchange-local date of the pull, the open UTC day is still dropped",
-                  got == three("2026-01-05"), str(got))
+        chk.check("adapter: first_seen is the exchange-local time of the pull, the open UTC day is still dropped",
+                  got == three("2026-01-05T20:30:00"), str(got))
         # Local date later than the UTC date: 2026-01-05 20:00 UTC = 2026-01-06 05:00 in Tokyo (+09:00).
         got = pull("--exchange-tz=+09:00", mtime=at(5, 20))[1]
         chk.check("adapter: a zone ahead of UTC stamps the later local date while the UTC day (01-05) is dropped",
-                  got == two("2026-01-06"), str(got))
+                  got == two("2026-01-06T05:00:00"), str(got))
         # Zone unknown: the local date can be one day later than the UTC date, so take the next date (careful).
         got = pull(mtime=at(6, 1, 30))[1]
         chk.check("adapter: without an exchange zone first_seen is the day after the UTC pull date (cautious)",
@@ -645,7 +681,7 @@ def adapter_checks(chk: Checker) -> None:
         # An explicit pull moment replaces the file time.
         got = pull("2026-01-06T01:30", "--exchange-tz=-05:00", mtime=at(20, 0))[1]
         chk.check("adapter: an explicit UTC pull time overrides the file time and still maps to the local date",
-                  got == three("2026-01-05"), str(got))
+                  got == three("2026-01-05T20:30:00"), str(got))
         # A bare pull date has no time of day, so the local date is unclear: cautious next date, whatever the zone.
         got = pull("2026-01-04", "--exchange-tz=-05:00")[1]
         chk.check("adapter: an explicit pull date without a time is cautious: next date; the UTC day still filters",
@@ -658,10 +694,104 @@ def adapter_checks(chk: Checker) -> None:
         else:
             got = pull("--exchange-tz=America/New_York", mtime=at(6, 1, 30))[1]
             chk.check("adapter: an IANA zone name works like the fixed offset (winter time)",
-                      got == three("2026-01-05"), str(got))
+                      got == three("2026-01-05T20:30:00"), str(got))
         chk.check("adapter: a malformed pull date is refused", pull("not-a-date")[0] != 0)
         chk.check("adapter: an unknown exchange zone is refused, not guessed",
                   pull("--exchange-tz=Mars/Base")[0] != 0 and pull("--exchange-tz=-5")[0] != 0)
+        bad = ("-05:99", "+05:60", "+15:00", "+14:30", "-12:30", "+24:00", "+99:00")
+        results = {z: pull(f"--exchange-tz={z}") for z in bad}
+        chk.check("adapter: an offset with impossible hours or minutes is refused and nothing is written",
+                  all(code != 0 and rows is None for code, rows in results.values()), str(results))
+        good = ("-12:00", "+14:00", "+05:45", "+00:00")
+        chk.check("adapter: real offsets at the edges are accepted",
+                  all(pull(f"--exchange-tz={z}")[0] == 0 for z in good))
+
+        # The curl examples ask for a window that every key can request.
+        doc = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
+        asked = re.findall(r'kind=mentions&days=([^"]+)"', doc)
+        chk.check("adapter: both curl examples take the number of days from a setting",
+                  asked == ["${ASSETFEED_DAYS:-7}", "$days"], str(asked))
+        chk.check("adapter: without the setting the PowerShell example asks for 7 days",
+                  "$days = if ($env:ASSETFEED_DAYS) { $env:ASSETFEED_DAYS } else { 7 }" in doc)
+
+        # Refusals as the API sends them: a short message saying what to do, no traceback, nothing written.
+        def refused(body: str) -> tuple[int, str, bool]:
+            saved = Path(tmp) / f"refused{next(runs)}.json"
+            saved.write_text(body, encoding="utf-8")
+            out = Path(tmp) / f"refused{next(runs)}.csv"
+            done = subprocess.run([sys.executable, "-I", str(script), str(saved), str(out)],
+                                  capture_output=True, text=True)
+            return done.returncode, done.stderr.strip(), out.exists()
+
+        cases = (  # HTTP status, error code, words the message must contain
+            (401, "unauthenticated", "key was not accepted"),
+            (401, "invalid_api_key", "key was not accepted"),
+            (403, "tier_restricted", "ASSETFEED_DAYS to 7 or fewer"),
+            (429, "credits_exhausted", "no requests left"),
+            (429, "insufficient_credits", "no requests left"),
+            (429, "member_limit_reached", "no requests left"),
+            (429, "rate_limited", "Wait a while"),
+            (429, "too_many_invalid_keys", "wrong key"),
+            (422, "unavailable", "server text"),
+        )
+        for status, code, words in cases:
+            got = refused(json.dumps({"success": False, "error": {"code": code, "message": "server text"}}))
+            chk.check(f"adapter: HTTP {status} {code} gives a clear message and writes nothing",
+                      got[0] != 0 and words in got[1] and "Traceback" not in got[1] and not got[2], str(got))
+        for name, body, words in (("a blocked account", '{"error": "account_blocked"}', "account_blocked"),
+                                  ("a rejected parameter", '{"message": "The days must be 3 or 7."}', "days must be"),
+                                  ("an empty file", "", "no readable response"),
+                                  ("an HTML error page", "<html>502</html>", "no readable response")):
+            got = refused(body)
+            chk.check(f"adapter: {name} gives a clear message and writes nothing",
+                      got[0] != 0 and words in got[1] and "Traceback" not in got[1] and not got[2], str(got))
+        # Daily 7-day pulls that end two days before the pull: the file grows by one new day per pull.
+        history = Path(tmp) / "history.csv"
+        for first, pulled in ((1, "2026-02-09T21:00"), (2, "2026-02-10T21:00")):
+            week = Path(tmp) / f"week{first}.json"
+            week.write_text(json.dumps({"success": True, "data": {"series": [
+                {"date": f"2026-02-{day:02d}", "value": day} for day in range(first, first + 7)]}}), encoding="utf-8")
+            subprocess.run([sys.executable, "-I", str(script), str(week), str(history), pulled,
+                            "--exchange-tz=-05:00"], capture_output=True, text=True, check=True)
+        rows = lead_lag.load_chatter(str(history))
+        chk.check("adapter: two 7-day pulls a day apart give 8 days, each pull kept as its own vintage",
+                  len(rows) == 14 and len({r["date"] for r in rows}) == 8, str(len(rows)))
+
+        # Two pulls on one local day keep their order, whatever order they are appended in.
+        def append(out: Path, value: int, pulled: str, *args: str) -> int:
+            saved = Path(tmp) / f"same_day{next(runs)}.json"
+            saved.write_text(json.dumps({"success": True, "data": {"series": [
+                {"date": "2026-01-03", "value": value}]}}), encoding="utf-8")
+            return subprocess.run([sys.executable, "-I", str(script), str(saved), str(out), pulled, *args],
+                                  capture_output=True, text=True).returncode
+
+        def latest(out: Path) -> int | None:
+            return lead_lag.VintageIndex(lead_lag.load_chatter(str(out))).value_at(date(2026, 1, 3), date(2026, 1, 9))
+
+        newest_first = Path(tmp) / "newest_first.csv"
+        append(newest_first, 90, "2026-01-05T20:00", "--exchange-tz=-05:00")
+        append(newest_first, 50, "2026-01-05T14:00", "--exchange-tz=-05:00")
+        chk.check("adapter: an older same-day pull appended later does not replace the newer value",
+                  latest(newest_first) == 90, str(latest(newest_first)))
+        rows = lead_lag.load_chatter(str(newest_first))
+        chk.check("adapter: first_seen keeps the exchange-local time of each pull",
+                  [r["first_seen"] for r in rows] == [datetime(2026, 1, 5, 15, 0), datetime(2026, 1, 5, 9, 0)],
+                  str([r["first_seen"] for r in rows]))
+        edge = Path(tmp) / "edge.csv"
+        append(edge, 1, "2026-01-05T21:00:00.500000", "--exchange-tz=-05:00")
+        seen = lead_lag.load_chatter(str(edge))[0]["first_seen"]
+        chk.check("adapter: a fraction of a second is rounded up, so a pull is never seen earlier than it was",
+                  seen == datetime(2026, 1, 5, 16, 0, 1), str(seen))
+
+        # Without a zone there is no local time: a second, different value for the same date stamp is refused.
+        no_zone = Path(tmp) / "no_zone.csv"
+        append(no_zone, 90, "2026-01-05T20:00")
+        before = no_zone.read_text(encoding="utf-8")
+        code = append(no_zone, 50, "2026-01-05T14:00")
+        chk.check("adapter: without a zone an older same-day pull cannot overwrite the value already saved",
+                  code != 0 and no_zone.read_text(encoding="utf-8") == before and latest(no_zone) == 90, str(code))
+        chk.check("adapter: appending the same values again is still allowed",
+                  append(no_zone, 90, "2026-01-05T20:00") == 0)
 
         # The header is written when the file is missing or empty, and only then.
         header = "date,count,first_seen"
